@@ -1,6 +1,6 @@
 # Notes
 
-Team: Your Name, Partner Name
+Team: Vladimir Artemyev, Konstantin Koshevoy
 
 **How to run my image:**
 
