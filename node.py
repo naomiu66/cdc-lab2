@@ -11,8 +11,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 NODE_ID = os.environ["NODE_ID"]
 PEERS = os.environ["PEERS"].split(",")
 
-lock = threading.Lock()                         # protects clock, log and received: requests run in parallel threads
+lock = threading.Lock()                         # protects the variables below: requests run in parallel threads
 clock = 0                                       # Lamport clock of this node
+vc = {}                                         # vector clock: events per node, a missing node counts as 0
 log = []                                        # messages in the order this node received them
 received = set()                                # (from, lamport) of messages from other nodes, to ignore duplicates
 outbox = {peer: queue.Queue() for peer in PEERS}        # one queue per peer: a cut peer does not delay the other
@@ -22,7 +23,9 @@ def say(text):
     global clock
     with lock:
         clock += 1
-        message = {"text": text, "from": NODE_ID, "lamport": clock}
+        vc[NODE_ID] = vc.get(NODE_ID, 0) + 1
+        # dict(vc) is a copy: the message keeps the clock of this moment when vc changes later
+        message = {"text": text, "from": NODE_ID, "lamport": clock, "vc": dict(vc)}
         log.append(message)
         for q in outbox.values():               # inside the lock, so every queue has the same order as the log
             q.put(message)
@@ -37,7 +40,10 @@ def receive(message):
             return
         received.add(key)
         clock = max(clock, message["lamport"]) + 1
-        log.append(message)                     # keeps the sender's Lamport time
+        for node, count in message["vc"].items():       # learn everything the sender knew
+            vc[node] = max(vc.get(node, 0), count)
+        vc[NODE_ID] = vc.get(NODE_ID, 0) + 1            # receiving is an event of this node too
+        log.append(message)                     # keeps the sender's clocks
 
 
 def send_forever(peer):
