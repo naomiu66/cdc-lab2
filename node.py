@@ -5,6 +5,7 @@ import os
 import queue
 import threading
 import time
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -18,7 +19,14 @@ log = []                                        # messages in the order this nod
 shown = {}                                      # how many messages from each node are in the log
 waiting = []                                    # messages that arrived before something their sender had seen
 received = set()                                # (from, lamport) of messages from other nodes, to ignore duplicates
+store = {}                                      # key -> list of versions {"value", "vc"}; more than one = conflict
+used = {}                                       # key -> highest counter this node has given to a write of that key
 outbox = {peer: queue.Queue() for peer in PEERS}        # one queue per peer: a cut peer does not delay the other
+
+
+def broadcast(path, body):
+    for q in outbox.values():
+        q.put((path, body))
 
 
 def say(text):
@@ -26,56 +34,69 @@ def say(text):
     with lock:
         clock += 1
         vc[NODE_ID] = vc.get(NODE_ID, 0) + 1
-        # dict(vc) is a copy: the message keeps the clock of this moment when vc changes later
         message = {"text": text, "from": NODE_ID, "lamport": clock, "vc": dict(vc),
-                   "seen": dict(shown)}         # what was in our log before this message
+                   "seen": dict(shown)}
         log.append(message)
         shown[NODE_ID] = shown.get(NODE_ID, 0) + 1
-        for q in outbox.values():               # inside the lock, so every queue has the same order as the log
-            q.put(message)
+        broadcast("/message", message)
 
 
 def receive(message):
-    # A node raises its clock for every send, so sender + Lamport time identifies one message.
     key = (message["from"], message["lamport"])
     with lock:
-        if key in received:                     # already shown or already waiting
+        if key in received:
             return
         received.add(key)
         waiting.append(message)
-        # Showing one message can unblock others, so search again after each one.
         while (ready := next((m for m in waiting if can_show(m)), None)) is not None:
             waiting.remove(ready)
             show(ready)
 
 
 def can_show(message):
-    """True if our log has at least as many messages from every node as the sender had. Call with the lock held."""
     return all(shown.get(node, 0) >= count for node, count in message["seen"].items())
 
 
 def show(message):
-    """The receive event: update both clocks and add the message to the log. Call with the lock held."""
     global clock
     clock = max(clock, message["lamport"]) + 1
-    for node, count in message["vc"].items():           # learn everything the sender knew
+    for node, count in message["vc"].items():
         vc[node] = max(vc.get(node, 0), count)
-    vc[NODE_ID] = vc.get(NODE_ID, 0) + 1                # receiving is an event of this node too
-    log.append(message)                         # keeps the sender's clocks
+    vc[NODE_ID] = vc.get(NODE_ID, 0) + 1
+    log.append(message)
     shown[message["from"]] = shown.get(message["from"], 0) + 1
+
+
+def covers(x, y):
+    return all(x.get(node, 0) >= count for node, count in y.items())
+
+
+def write(key, value, context):
+    with lock:
+        used[key] = max(used.get(key, 0), context.get(NODE_ID, 0)) + 1
+        version = {"value": value, "vc": {**context, NODE_ID: used[key]}}
+        merge(key, version)
+        broadcast("/replicate", {"key": key, "version": version})
+
+
+def merge(key, new):
+    versions = store.get(key, [])
+    if any(covers(v["vc"], new["vc"]) for v in versions):
+        return
+    store[key] = [v for v in versions if not covers(new["vc"], v["vc"])] + [new]
 
 
 def send_forever(peer):
     while True:
-        message = outbox[peer].get()
-        data = json.dumps(message).encode()
+        path, body = outbox[peer].get()
+        data = json.dumps(body).encode()
         while True:
             try:
-                req = urllib.request.Request(f"http://{peer}/message", data, {"Content-Type": "application/json"})
+                req = urllib.request.Request(f"http://{peer}{path}", data, {"Content-Type": "application/json"})
                 with urllib.request.urlopen(req, timeout=1):
-                    break                       # status 200: delivered
+                    break
             except (OSError, http.client.HTTPException):
-                time.sleep(0.2)                 # unreachable, timeout or HTTP error: try again
+                time.sleep(0.2)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -90,6 +111,9 @@ class Handler(BaseHTTPRequestHandler):
     def body(self):
         return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
 
+    def key(self):
+        return urllib.parse.unquote(self.path.removeprefix("/kv/"))
+
     def do_GET(self):
         if self.path == "/health":
             return self.reply(200, {"node": NODE_ID})
@@ -97,7 +121,11 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 messages = list(log)
             return self.reply(200, {"messages": messages})
-        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
+        if self.path.startswith("/kv/"):
+            with lock:
+                versions = list(store.get(self.key(), []))
+            return self.reply(200, {"versions": versions})
+        self.reply(404, {"error": "not found"})
 
     def do_POST(self):
         if self.path == "/say":                 # from a client
@@ -106,10 +134,19 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/message":             # from another node
             receive(self.body())
             return self.reply(200, {"ok": True})
+        if self.path == "/replicate":           # from another node
+            body = self.body()
+            with lock:
+                merge(body["key"], body["version"])
+            return self.reply(200, {"ok": True})
         self.reply(404, {"error": "not found"})
 
     def do_PUT(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
+        if self.path.startswith("/kv/"):
+            body = self.body()
+            write(self.key(), body["value"], body.get("context") or {})
+            return self.reply(200, {"ok": True})
+        self.reply(404, {"error": "not found"})
 
     def log_message(self, *args):
         pass
